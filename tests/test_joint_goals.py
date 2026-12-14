@@ -109,3 +109,15 @@ class JointGoals(unittest.TestCase):
         goal = engine.outcome_selector(["", "/"], ['{"":null}', 'null'])
         self.assertTrue(engine.outcome_goal(exited('{"":null}'), goal))
         self.assertFalse(engine.outcome_goal(exited('{"":0}'), goal))
+
+    def test_selected_fields_inside_and_beside_deep_stdout(self):
+        goal = engine.outcome_selector(["/records", "/totals/0"], ["9", "3370"])
+        for depth in (99, 100, 101, 500):
+            with self.subTest(depth=depth):
+                tree = "[" * depth + "0" + "]" * depth
+                correct = '{"tree":' + tree + ',"records":9,"totals":[3370]}'
+                wrong = '{"records":9.0,"totals":[3370],"tree":' + tree + '}'
+                self.assertEqual(engine.outcome_result(exited(correct), goal), (True, [True, True]))
+                self.assertEqual(engine.outcome_result(exited(wrong), goal), (False, [False, True]))
+                leaf = engine.outcome_selector("/tree" + "/0" * depth, "0")
+                self.assertTrue(engine.outcome_goal(exited(correct), leaf))

@@ -66,7 +66,12 @@ For successful exits the retained selector uses the native typed encoding.
 Two to sixteen distinct pointers share one captured stdout document. Every
 check must match in the alternate run and the original must fail the joint
 goal. The reader preserves number token types, rejects duplicate names and
-does not execute the original program. See the [matching rules](../../docs/EXECUTION.md#stdout-goals).
+does not execute the original program. The reader walks each 128 KiB stdout
+stream iteratively. Deep fields outside the selected values do not count
+against the surrounding experiment record’s display depth. A reader unable
+to decide either side marks the outcome check unavailable and withholds the
+alternate download. Malformed stdout still fails a requested JSON condition.
+See the [matching rules](../../docs/EXECUTION.md#stdout-goals).
 
 The browser verifies UTF-8 artifact-text hashes via WebCrypto where available.
 Only matching actual artifact text is downloadable; alternate downloads are

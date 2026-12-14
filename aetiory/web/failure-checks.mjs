@@ -55,6 +55,46 @@ for (const [raw, match] of [
  assert.equal(outcomeGoal(outcome(raw), combined), match);
  checks++;
 }
+// The selected scalar is shallow even when its document contains deep trees.
+const hashes = {before: 'match', after: 'match'};
+for (const depth of [99, 100, 101, 500]) {
+ const tree = '['.repeat(depth) + '0' + ']'.repeat(depth);
+ const correct = '{"tree":' + tree + ',"records":9,"totals":[3370]}';
+ const wrong = '{"records":9.0,"totals":[3370],"tree":' + tree + '}';
+ assert.equal(outcomeGoal(outcome(correct), combined), true);
+ assert.equal(outcomeGoal(outcome(wrong), combined), false);
+ assert.equal(outcomeGoal(outcome(correct), selector('/tree' + '/0'.repeat(depth), ['int', '0'])), true);
+ const pair = structuredClone(genuine);
+ pair.selector = combined;
+ pair.artifacts.before.text = outcome(wrong);
+ pair.artifacts.after.text = outcome(correct);
+ assert.equal(receiptAssessment(pair, hashes).accepted, true);
+ [pair.artifacts.before, pair.artifacts.after] = [pair.artifacts.after, pair.artifacts.before];
+ assert.equal(receiptAssessment(pair, hashes).contradictory, true);
+ checks += 5;
+}
+// Unavailable parsing on either side must never turn into a false predicate
+// (including a false original that would wrongly justify acceptance).
+for (const side of ['before', 'after']) {
+ const before = '{"records":8,"totals":[3370]}', after = '{"records":9,"totals":[3370]}';
+ const pair = structuredClone(genuine);
+ pair.selector = combined;
+ pair.artifacts.before.text = outcome(before);
+ pair.artifacts.after.text = outcome(after);
+ const unavailable = side === 'before' ? before : after;
+ try {
+  JSON.parse = (text, ...rest) => {
+   if (text === unavailable) throw new RangeError('Test reader limit');
+   return nativeParse(text, ...rest);
+  };
+  assert.equal(outcomeGoal(outcome(unavailable), combined), null);
+  assert.deepEqual(receiptAssessment(pair, hashes), {
+   accepted:false, contradictory:false, downloadAfter:false, goalUnavailable:true,
+  });
+  checks += 2;
+ } finally { JSON.parse = nativeParse; }
+}
+
 assert.match(selectorText(combined), /records = 9 .*totals\/0 = 3370/);
 assert.equal(outcomeGoal(outcome('9'),selector('',['int','9'])),true);
 assert.equal(outcomeGoal(outcome('9.0'),selector('',['int','9'])),false);

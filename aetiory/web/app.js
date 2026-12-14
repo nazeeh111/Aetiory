@@ -22,8 +22,12 @@ export function validatePayload(payload){
 }
 // JSON.parse validates syntax first. This second bounded walk associates each
 // number token with its container so 1, 1.0 and nested values remain distinct.
+const STREAM_BYTES = 131072;
 let recordNumbers = new WeakMap();
 export function parseRecord(text, boxNumbers = false) {
+ if (boxNumbers && new TextEncoder().encode(text).length > STREAM_BYTES) {
+  throw new RangeError('Captured stdout exceeds 128 KiB.');
+ }
  const value = JSON.parse(text);
  const numbers = new WeakMap();
  const primitive = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null/y;
@@ -37,55 +41,58 @@ export function parseRecord(text, boxNumbers = false) {
   }
   throw Error('Invalid string.');
  }
- function visit(current, parent, key, depth) {
-  if (depth > (boxNumbers ? 100 : 40)) throw Error('Record nesting exceeds the supported limit.');
+ // The outer record has a presentation depth bound. Stdout already has a
+ // 128 KiB byte limit. Walk it iteratively so an unrelated subtree cannot
+ // consume the reader's call stack or the selected value comparison budget.
+ const root = [value];
+ const frames = [{container: root}];
+ while (frames.length) {
+  const frame = frames[frames.length - 1];
+  const parent = frame.container;
+  let key = 0;
   whitespace();
-  const next = text[position];
-  if (next === '"') { readString(); return; }
-  if (next === '{') {
-   position++; whitespace();
-   const keys = new Set();
-   if (text[position] === '}') { position++; return; }
-   while (true) {
-    whitespace();
-    const name = readString();
-    if (keys.has(name)) throw Error('Duplicate record keys are unsupported.');
-    keys.add(name); whitespace(); position++; // colon, validated above
-    visit(current[name], current, name, depth + 1);
-    whitespace();
-    if (text[position++] === '}') return;
+  if (!frame.close) {
+   frames.pop(); // synthetic root for a top-level numeric token
+  } else {
+   if (text[position] === frame.close) { position++; frames.pop(); continue; }
+   if (frame.index) { position++; whitespace(); } // comma, validated by JSON.parse
+   key = frame.index++;
+   if (frame.keys) {
+    key = readString();
+    if (frame.keys.has(key)) throw new SyntaxError('Duplicate record keys are unsupported.');
+    frame.keys.add(key);
+    whitespace(); position++; whitespace();
    }
   }
-  if (next === '[') {
-   position++; whitespace();
-   if (text[position] === ']') { position++; return; }
-   let index = 0;
-   while (true) {
-    visit(current[index], current, String(index), depth + 1);
-    index++; whitespace();
-    if (text[position++] === ']') return;
+  if (!boxNumbers && frames.length > 40) throw new RangeError('Record nesting exceeds the supported limit.');
+  const next = text[position], current = parent[key];
+  if (next === '"') { readString(); continue; }
+  if (next === '{' || next === '[') {
+   // A repeated name can shadow an earlier container in JSON.parse's result.
+   if (!current || typeof current !== 'object' || Array.isArray(current) !== (next === '[')) {
+    throw new SyntaxError('Duplicate record keys are unsupported.');
    }
+   position++;
+   frames.push({container: current, index: 0, close: next === '{' ? '}' : ']',
+                keys: next === '{' ? new Set() : null});
+   continue;
   }
   primitive.lastIndex = position;
   const match = primitive.exec(text);
-  if (!match) throw Error('Invalid record value.');
+  if (!match) throw new SyntaxError('Invalid record value.');
   position = primitive.lastIndex;
-  if (parent && typeof current === 'number') {
-   if (boxNumbers) {
-    if (/[.eE]/.test(match[0]) && !Number.isFinite(current)) throw Error('Nonfinite stdout value.');
-    // Preserve even a large integer's exact source digits for BigInt comparison.
-    const boxed = {};
-    numbers.set(boxed, match[0]);
-    parent[key] = boxed;
-    return;
-   }
+  if (typeof current !== 'number') continue;
+  if (boxNumbers) {
+   if (/[.eE]/.test(match[0]) && !Number.isFinite(current)) throw new SyntaxError('Nonfinite stdout value.');
+   const boxed = {};
+   numbers.set(boxed, match[0]); // preserve exact integer digits and float syntax
+   parent[key] = boxed;
+  } else {
    let tokens = numbers.get(parent);
    if (!tokens) { tokens = new Map(); numbers.set(parent, tokens); }
    tokens.set(String(key), match[0]);
   }
  }
- const root = [value];
- visit(value, root, 0, 0);
  return {value: root[0], numbers};
 }
 function numberToken(parent, key, value) {
@@ -120,7 +127,7 @@ function typedEqual(value,expected,numbers){
 }
 export function validOutcome(o){
  if(!o||typeof o!=='object'||Array.isArray(o)||Object.keys(o).sort().join(',')!=='exception,exit_code,kind,schema,stderr,stdout'||o.schema!=='target-outcome/1'||!['exit','exception'].includes(o.kind)||!Number.isInteger(o.exit_code)||o.exit_code<0||o.exit_code>255)return false;
- for(const stream of ['stdout','stderr'])if(typeof o[stream]!=='string'||new TextEncoder().encode(o[stream]).length>131072)return false;
+ for(const stream of ['stdout','stderr'])if(typeof o[stream]!=='string'||new TextEncoder().encode(o[stream]).length>STREAM_BYTES)return false;
  if(o.kind==='exit')return o.exception===null;
  const e=o.exception;if(o.exit_code!==1||!e||typeof e!=='object'||Array.isArray(e)||Object.keys(e).sort().join(',')!=='frames,message,type'||typeof e.type!=='string'||e.type.length>4096||typeof e.message!=='string'||e.message.length>4096||!Array.isArray(e.frames)||e.frames.length>64)return false;
  return e.frames.every(f=>f&&typeof f==='object'&&!Array.isArray(f)&&Object.keys(f).sort().join(',')==='file,function,line'&&typeof f.file==='string'&&f.file.length<=4096&&typeof f.function==='string'&&f.function.length<=4096&&Number.isSafeInteger(f.line)&&f.line>=1);
@@ -170,12 +177,15 @@ export function outcomeGoal(text, selector) {
   if (!checks.length) return true;
   let parsed;
   try { parsed = parseRecord(outcome.stdout, true); }
-  catch { return false; }
+  catch (error) {
+   // A malformed document fails the condition. A reader limitation is unknown.
+   return error instanceof SyntaxError ? false : null;
+  }
   return checks.every(check => matchesPointer(parsed.value, check, parsed.numbers));
  } catch { return null; }
 }
-function outcomeAssessment(e){if(e.selector.kind!=='successful-exit')return true;if(!e.artifacts.after)return false;try{if(!validOutcome(JSON.parse(e.artifacts.before.text))||!validOutcome(JSON.parse(e.artifacts.after.text)))return false;const before=outcomeGoal(e.artifacts.before.text,e.selector),after=outcomeGoal(e.artifacts.after.text,e.selector);if(before===null||after===null)return null;return before===false&&after===true;}catch{return false;}}
-export function receiptAssessment(e,hashes){const allGuards=guardDefinitions.every(([key])=>e.guards[key]===true);const hashesMatch=hashes.before==='match'&&hashes.after==='match';const retainedChange=e.changes.some(c=>c.selected&&JSON.stringify(semanticValue(c.before,c,'before'))!==JSON.stringify(semanticValue(c.after,c,'after')));const goal=outcomeAssessment(e);const retainedReturn=e.event!==null&&e.event.portable_expected!==undefined&&e.event.portable_replacement!==undefined;return{accepted:e.status==='accepted'&&allGuards&&hashesMatch&&retainedChange&&retainedReturn&&goal===true,contradictory:e.status==='accepted'&&(guardDefinitions.some(([key])=>e.guards[key]===false)||!retainedChange||!retainedReturn||goal===false),downloadAfter:['accepted','no_effect'].includes(e.status)&&hashes.after==='match'&&goal===true};}
+function outcomeAssessment(e){if(e.selector.kind!=='successful-exit')return true;if(!e.artifacts.after)return false;try{if(!validOutcome(JSON.parse(e.artifacts.before.text))||!validOutcome(JSON.parse(e.artifacts.after.text)))return false;const before=outcomeGoal(e.artifacts.before.text,e.selector),after=outcomeGoal(e.artifacts.after.text,e.selector);if(before===null||after===null)return null;return before===false&&after===true;}catch(error){return error instanceof SyntaxError?false:null;}}
+export function receiptAssessment(e,hashes){const allGuards=guardDefinitions.every(([key])=>e.guards[key]===true);const hashesMatch=hashes.before==='match'&&hashes.after==='match';const retainedChange=e.changes.some(c=>c.selected&&JSON.stringify(semanticValue(c.before,c,'before'))!==JSON.stringify(semanticValue(c.after,c,'after')));const goal=outcomeAssessment(e);const retainedReturn=e.event!==null&&e.event.portable_expected!==undefined&&e.event.portable_replacement!==undefined;return{...(goal===null?{goalUnavailable:true}:{}),accepted:e.status==='accepted'&&allGuards&&hashesMatch&&retainedChange&&retainedReturn&&goal===true,contradictory:e.status==='accepted'&&(guardDefinitions.some(([key])=>e.guards[key]===false)||!retainedChange||!retainedReturn||goal===false),downloadAfter:['accepted','no_effect'].includes(e.status)&&hashes.after==='match'&&goal===true};}
 export function valueText(v,parent=null,key=''){return typeof v==='string'?v:exactJSON(v,parent,key);}
 function typedGoalText(p){const [kind,value]=p;if(kind==='none')return 'null';if(kind==='int')return value+' (integer)';if(kind==='float')return String(floatHex(value))+' (decimal)';if(kind==='list')return '['+value.map(typedGoalText).join(', ')+']';if(kind==='dict')return '{'+value.map(([k,v])=>JSON.stringify(k[1])+': '+typedGoalText(v)).join(', ')+'}';return JSON.stringify(value);}
 export function selectorText(s) {
@@ -197,7 +207,7 @@ function snapshot(value){return value&&typeof value==='object'&&!Array.isArray(v
 function snapshotSegments(value,kind='plain'){if(typeof value==='string')return[{text:value,kind}];if(!snapshot(value))return[{text:valueText(value),kind:'plain'}];const attr=Array.isArray(value.attrs)?value.attrs.find(x=>Array.isArray(x)&&x[0]==='class'):null;const next=attr&&['diff_add','diff_sub','diff_chg'].includes(attr[1])?attr[1]:kind;return snapshotContent(value).flatMap(v=>snapshotSegments(v,next));}
 function renderValue(id,value,parent,key){const node=$(id);if(!snapshot(value)){node.textContent=valueText(value,parent,key);return;}node.replaceChildren();for(const part of snapshotSegments(value))node.append(element('span',part.text,'diff-segment '+part.kind));}
 function renderSelection(){const e=state.experiment;const c=e.changes[state.row];if(!c){set('selection-context',e.id+' / No retained changed field');set('before-value','No retained changed value.');set('after-value','No retained changed value.');tag('selected-tag','No field retained');set('effect-note','The record contains no accepted output change.');return;}set('selection-context',e.id+' / '+(c.path||'(root)')+' / '+(c.selected?'original target':'collateral'));renderValue('before-value',c.before,c,'before');renderValue('after-value',c.after,c,'after');tag('selected-tag',c.selected?'Original target':'Collateral field',c.selected?'good':'');const assessment=receiptAssessment(e,state.hashes);set('effect-note',assessment.accepted?(c.selected?'A recorded paired return experiment changed this selected result.':'This additional output change was retained as collateral from the same recorded experiment.'):'These are recorded values. An accepted effect is not established by the currently available guard and byte checks.');for(const row of $('changes').children)row.classList.toggle('active',Number(row.dataset.index)===state.row);}
-function renderReceipt(){const e=state.experiment;const assessment=receiptAssessment(e,state.hashes);const imported=state.imported||e.mode==='imported';let heading,label,kind='';if(assessment.contradictory){heading='The receipt contradicts its accepted status.';label='CONTRADICTORY RECORD';kind='bad';}else if(assessment.accepted){heading='The recorded effect has its required guards.';label=imported?'UNAUTHENTICATED IMPORT':'RECORDED ACCEPTED EFFECT';kind='good';}else{heading=e.status==='no_effect'?'No selected effect was recorded.':e.status==='refused'?'This experiment was refused.':e.status==='partial'?'This is an incomplete experiment.':'Required checks are missing or unavailable.';label=e.status.toUpperCase().replace('_',' ');}
+function renderReceipt(){const e=state.experiment;const assessment=receiptAssessment(e,state.hashes);const imported=state.imported||e.mode==='imported';let heading,label,kind='';if(assessment.contradictory){heading='The receipt contradicts its accepted status.';label='CONTRADICTORY RECORD';kind='bad';}else if(assessment.goalUnavailable){heading='This reader could not check the recorded outcome. Recheck the original run locally.';label='CHECK UNAVAILABLE';}else if(assessment.accepted){heading='The recorded effect has its required guards.';label=imported?'UNAUTHENTICATED IMPORT':'RECORDED ACCEPTED EFFECT';kind='good';}else{heading=e.status==='no_effect'?'No selected effect was recorded.':e.status==='refused'?'This experiment was refused.':e.status==='partial'?'This is an incomplete experiment.':'Required checks are missing or unavailable.';label=e.status.toUpperCase().replace('_',' ');}
  set('receipt-heading',heading);tag('status-label',label,kind);set('integrity-note',`Output bytes: original ${state.hashes.before}; alternate ${state.hashes.after}. Matching hashes check record consistency, not authenticity or a fresh execution.`);
  $('guards').replaceChildren();for(const [key,label,detail] of guardDefinitions){const result=e.guards[key];const li=element('li');const symbol=element('span',result===true?'✓':result===false?'×':'?', 'guard-symbol '+(result===true?'pass':result===false?'fail':''));const copy=element('div',label+' · '+(result===true?'recorded pass':result===false?'recorded fail':'not retained'));copy.append(element('small',detail));li.append(symbol,copy);$('guards').append(li);}
  $('download-before').disabled=state.hashes.before!=='match';$('download-after').disabled=!assessment.downloadAfter;renderSelection();
