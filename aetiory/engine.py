@@ -225,14 +225,11 @@ def validate_selector(selector):
     if type(selector) is not dict:
         raise Refusal("Invalid selector schema")
     kind = selector.get("kind")
-    if kind == "outcome" and set(selector) == {"kind", "stdout_pointer", "stdout_expected"}:
-        pointer, expected = selector["stdout_pointer"], selector["stdout_expected"]
-        if pointer is None:
-            if expected is not None:
-                raise Refusal("Outcome stdout predicate requires both pointer and expected value")
-        elif type(pointer) is not str or not portable(expected) or len(encoded(expected)) > 2048:
-            raise Refusal("Invalid outcome stdout predicate")
-        else:
+    if kind == "outcome":
+        for check in stdout_checks(selector):
+            pointer, expected = check["pointer"], check["expected"]
+            if type(pointer) is not str or not portable(expected) or len(encoded(expected)) > 2048:
+                raise Refusal("Invalid typed stdout goal or expected value over 2 KiB")
             pointer_tokens(pointer)
     elif kind == "jsonpath" and set(selector) == {"kind", "pointer", "encoding"}:
         if type(selector["pointer"]) is not str or selector["encoding"] not in ("json", "literal"):
@@ -458,20 +455,89 @@ def strict_json_equal(a, b, depth=0):
     return type(a) in (str, int, float, bool, type(None)) and a == b
 
 
-def outcome_goal(outcome, selector):
+def stdout_options(parser):
+    parser.add_argument("--stdout-pointer", action="append", metavar="PATH",
+                        help="JSON pointer into stdout. Repeat with --stdout-equals for up to 16 fields.")
+    parser.add_argument("--stdout-equals", action="append", metavar="JSON",
+                        help="Exact JSON for the corresponding pointer. All pairs must match one output. Use = before negative numbers.")
+
+
+def outcome_selector(pointers, values):
+    """Parse repeated options in order, keeping the original one-goal wire shape."""
+    if pointers is None and values is None:
+        return {"kind": "outcome", "stdout_pointer": None, "stdout_expected": None}
+    paths = [pointers] if isinstance(pointers, str) else pointers
+    expected = [values] if isinstance(values, str) else values
+    if (not isinstance(paths, list) or not isinstance(expected, list) or len(paths) != len(expected)
+            or not 1 <= len(paths) <= 16 or not all(isinstance(v, str) for v in expected)):
+        raise Refusal("Supply 1–16 stdout pointer and expected JSON value pairs in order")
+    checks = [{"pointer": pointer, "expected": packed(decode_artifact(raw.encode("utf-8"), "json"))}
+              for pointer, raw in zip(paths, expected)]
+    if len(checks) == 1:
+        selector = {"kind": "outcome", "stdout_pointer": paths[0], "stdout_expected": checks[0]["expected"]}
+    else:
+        selector = {"kind": "outcome", "stdout_checks": checks}
+    validate_selector(selector)
+    return selector
+
+
+def stdout_checks(selector):
+    if set(selector) == {"kind", "stdout_pointer", "stdout_expected"}:
+        path, value = selector["stdout_pointer"], selector["stdout_expected"]
+        if path is None and value is None:
+            return []
+        return [{"pointer": path, "expected": value}]
+    if set(selector) != {"kind", "stdout_checks"}:
+        raise Refusal("Expected one stdout goal format")
+    checks = selector["stdout_checks"]
+    if (type(checks) is not list or not 2 <= len(checks) <= 16
+            or any(type(c) is not dict or set(c) != {"pointer", "expected"}
+                   or type(c["pointer"]) is not str for c in checks)):
+        raise Refusal("Invalid stdout checks")
+    if len({c["pointer"] for c in checks}) != len(checks):
+        raise Refusal("Each stdout pointer must be unique")
+    return checks
+
+
+def outcome_result(outcome, selector):
+    """Return joint success and per-field matches for one completed exit-zero trial."""
     validate_selector(selector)
     validate_target_outcome(outcome)
     if selector["kind"] != "outcome":
         raise Refusal("An outcome selector is required")
     if outcome["kind"] != "exit" or outcome["exit_code"] != 0:
-        return False
-    if selector["stdout_pointer"] is None:
-        return True
+        return False, None
+    checks = stdout_checks(selector)
+    if not checks:
+        return True, []
     try:
-        value, _ = selected_value(outcome["stdout"].encode("utf-8"), {"kind": "jsonpath", "pointer": selector["stdout_pointer"], "encoding": "json"})
-        return strict_json_equal(value, unpacked(selector["stdout_expected"]))
+        document = decode_artifact(outcome["stdout"].encode("utf-8"), "json")
     except (Refusal, UnicodeError):
-        return False
+        return False, [False] * len(checks)
+    matches = []
+    for check in checks:
+        try:
+            value, _ = _resolve_pointer(document, check["pointer"])
+            matches.append(strict_json_equal(value, unpacked(check["expected"])))
+        except Refusal:
+            matches.append(False)
+    return all(matches), matches
+
+
+def outcome_goal(outcome, selector):
+    return outcome_result(outcome, selector)[0]
+
+
+def stdout_summary(selector, trials):
+    checks = stdout_checks(selector)
+    matches = [t["stdout_matches"] for t in trials
+               if t.get("classification") in ("changed", "unchanged") and t.get("stdout_matches") is not None]
+    if any(type(row) is not list or len(row) != len(checks) or any(type(v) is not bool for v in row)
+           for row in matches):
+        raise Refusal("Inconsistent stdout comparison counts")
+    return {"exit_zero_trials": len(matches), "all_matched_trials": sum(map(all, matches)),
+            "checks": [{"pointer": c["pointer"], "matched_trials": sum(row[i] for row in matches)}
+                       for i, c in enumerate(checks)]}
 
 
 def execute_entry(manifest, capture, observed):
@@ -901,7 +967,19 @@ def decode_artifact(data, encoding):
     try:
         text = data.decode("utf-8", errors="strict")
         if encoding == "json":
-            return json.loads(text, parse_constant=lambda x: (_ for _ in ()).throw(Refusal("Non-finite JSON artifact")))
+            def unique(pairs):
+                result = dict(pairs)
+                if len(result) != len(pairs):
+                    raise Refusal("Repeated field in JSON artifact")
+                return result
+
+            def finite(token):
+                value = float(token)
+                if not math.isfinite(value):
+                    raise Refusal("Non-finite JSON artifact")
+                return value
+
+            return json.loads(text, object_pairs_hook=unique, parse_float=finite, parse_constant=finite)
         if encoding == "literal":
             tree = ast.parse(text, mode="eval")
             if sum(1 for _ in ast.walk(tree)) > 400000:
@@ -993,7 +1071,7 @@ def html_collateral(before, after):
 def selected_value(data, selector):
     validate_selector(selector)
     if selector["kind"] == "outcome":
-        return outcome_goal(decode_artifact(data, "json"), selector), None
+        return outcome_result(decode_artifact(data, "json"), selector)
     if selector["kind"] == "html":
         return html_tree(data).selected(selector["id"], selector["following_element_sibling"]), None
     if selector["kind"] == "text":
@@ -1002,9 +1080,12 @@ def selected_value(data, selector):
         if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
             raise Refusal("Invalid selected UTF-8 text character span")
         return text[start:end], None
-    root = decode_artifact(data, selector["encoding"])
+    return _resolve_pointer(decode_artifact(data, selector["encoding"]), selector["pointer"])
+
+
+def _resolve_pointer(root, pointer):
     value, parent = root, None
-    for token in pointer_tokens(selector["pointer"]):
+    for token in pointer_tokens(pointer):
         parent = value
         if type(value) is list:
             if not re.fullmatch(r"0|[1-9][0-9]*", token) or int(token) >= len(value):
@@ -1134,10 +1215,9 @@ def search(args):
     if successful_exit:
         if "execution" not in m:
             raise Refusal("Successful-exit search requires explicit outcome capture")
-        pointer, equal = getattr(args, "stdout_pointer", None), getattr(args, "stdout_equals", None)
-        if (pointer is None) != (equal is None):
-            raise Refusal("Outcome stdout predicate requires both pointer and JSON expected value")
-        selector = {"kind": "outcome", "stdout_pointer": pointer, "stdout_expected": packed(decode_artifact(equal.encode("utf-8"), "json")) if equal is not None else None}
+        selector = outcome_selector(getattr(args, "stdout_pointer", None), getattr(args, "stdout_equals", None))
+    elif getattr(args, "stdout_pointer", None) is not None or getattr(args, "stdout_equals", None) is not None:
+        raise Refusal("Stdout checks require --successful-exit")
     elif args.html_id is not None:
         selector = {"kind": "html", "id": args.html_id, "following_element_sibling": args.html_next_sibling}
     elif args.pointer is not None:
@@ -1205,11 +1285,12 @@ def search(args):
                     child = result["child"]
                     after = bounded_bytes(Path(child["directory"]) / m["artifact"], MAX_ARTIFACT_BYTES)
                     trial["artifact_changed"] = after != original
-                    new_target, _ = selected_value(after, selector)
+                    new_target, matches = selected_value(after, selector)
                     trial["selected_changed"] = type(new_target) is not type(target) or new_target != target
                     if selector["kind"] == "html":
                         trial["collateral"] = html_collateral(original, after)
                     elif selector["kind"] == "outcome":
+                        trial["stdout_matches"] = matches
                         trial["collateral"] = changes(decode_artifact(original, "json"), decode_artifact(after, "json"))
                     elif selector["kind"] == "jsonpath":
                         trial["collateral"] = changes(decode_artifact(original, selector["encoding"]), decode_artifact(after, selector["encoding"]))
@@ -1268,6 +1349,8 @@ def search(args):
     undo_equal = bool(not native_denial and undo.get("ok") and undo.get("artifact") == observation["plain"]["artifact"])
     summary = outcome(trials, len(candidates), opportunities, stop_trigger, bool(discovered), undo_equal, scan_complete=scan_error is None)
     report = {"schema": SCHEMA, "kind": "search", "status": "influence_confirmed" if discovered and undo_equal else "unresolved", "selector": selector, "selected_baseline": preview(target), "candidate_count": len(candidates), "trial_count": len(trials), "seconds": time.monotonic() - start, "search_seconds": search_seconds, "stop_trigger": stop_trigger, **summary, "observation_sha256": sha(observation_bytes), "observation_manifest_hash": observation["manifest_hash"], "outcome_code_sha256": outcome_code_hash, "trials": trials, "intervention_file": str(root / "intervention.json") if discovered else None, "fresh_undo": undo, "undo_byte_identical": undo_equal, "limitations": ["Candidate priority is not inferred dataflow; only selected-output changes confirmed by guarded fresh replay establish influence on this run.", "Temporary return replacement is a counterfactual experiment, not a source-level repair.", "Recorded call ancestry and bounded argument previews are not complete causal dataflow."]}
+    if selector["kind"] == "outcome" and stdout_checks(selector):
+        report["stdout_summary"] = stdout_summary(selector, trials)
     if outcome_check_error:
         report["outcome_check_error"] = outcome_check_error
     if scan_error:
@@ -1344,7 +1427,7 @@ def parser():
     s = sub.add_parser("search")
     s.add_argument("--observation", required=True); s.add_argument("--out", required=True)
     g = s.add_mutually_exclusive_group(required=True); g.add_argument("--pointer"); g.add_argument("--start", type=int); g.add_argument("--html-id"); g.add_argument("--successful-exit", action="store_true")
-    s.add_argument("--stdout-pointer"); s.add_argument("--stdout-equals")
+    stdout_options(s)
     s.add_argument("--html-next-sibling", type=int, default=0)
     s.add_argument("--end", type=int); s.add_argument("--encoding", choices=("json", "literal"), default="json")
     s.add_argument("--max-trials", type=int, default=128); s.add_argument("--seconds", type=float, default=120); s.add_argument("--timeout", type=float, default=30)
@@ -1362,7 +1445,7 @@ def main(argv=None):
         raise Refusal("Invalid bounded search configuration")
     result = {"observe": observe, "search": search, "replay": replay}[args.command](args)
     summary = {k: result[k] for k in ("schema", "kind", "status")}
-    for k in ("baseline_byte_parity", "candidate_count", "trial_count", "undo_byte_identical", "intervention_file", "termination_reason", "coverage", "next_action", "stop_trigger"):
+    for k in ("baseline_byte_parity", "candidate_count", "trial_count", "undo_byte_identical", "intervention_file", "termination_reason", "coverage", "next_action", "stop_trigger", "stdout_summary"):
         if k in result:
             summary[k] = result[k]
     print(json.dumps(summary))

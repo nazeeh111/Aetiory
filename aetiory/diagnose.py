@@ -12,13 +12,7 @@ def diagnose(args):
         seconds=args.seconds, html_next_sibling=0, start=None, end=None), search_mode=True)
     if type(args.title) is not str or not 1 <= len(args.title) <= 256:
         raise engine.Refusal("Choose a title of1..256 characters")
-    if (args.stdout_pointer is None) != (args.stdout_equals is None):
-        raise engine.Refusal("Pass both stdout pointer and expected JSON value, or neither")
-    if args.stdout_pointer is not None:
-        engine.pointer_tokens(args.stdout_pointer)
-        value = engine.decode_artifact(args.stdout_equals.encode("utf-8"), "json")
-        if not engine.portable(engine.packed(value)) or len(engine.encoded(engine.packed(value))) > 2048:
-            raise engine.Refusal("Expected stdout value must be portable and at most 2 KiB")
+    engine.outcome_selector(args.stdout_pointer, args.stdout_equals)
     root = engine.create_dir(args.out)
     result = {"schema": engine.SCHEMA, "kind": "diagnosis", "status": "refused",
               "directory": str(root), "source_repair": False}
@@ -37,6 +31,8 @@ def diagnose(args):
             encoding="json", max_trials=args.max_trials, seconds=args.seconds, timeout=args.timeout))
         result.update(search_file=str(root / "searched/search.json"), trial_count=search["trial_count"],
                       termination_reason=search["termination_reason"], coverage=search["coverage"], next_action=search["next_action"], stop_trigger=search["stop_trigger"])
+        if "stdout_summary" in search:
+            result["stdout_summary"] = search["stdout_summary"]
         if search["status"] != "influence_confirmed":
             result.update(status="unresolved", reason="No guarded return trial reached the requested exit/stdout outcome")
             return result
@@ -68,8 +64,7 @@ def parser():
     p.add_argument("--input", action="append", default=[])
     p.add_argument("--arg", action="append", default=[])
     p.add_argument("--out", required=True)
-    p.add_argument("--stdout-pointer", help="JSON pointer into the complete captured stdout")
-    p.add_argument("--stdout-equals", help="Exact expected JSON value; use = before a negative number")
+    engine.stdout_options(p)
     p.add_argument("--max-events", type=int, default=300000)
     p.add_argument("--max-trials", type=int, default=128)
     p.add_argument("--seconds", type=float, default=120)

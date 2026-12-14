@@ -21,6 +21,11 @@ for(let i=0;i<100&&!ids.get('load-status').textContent.startsWith('Evidence load
 assert.equal(fetchCalls,0);
 assert.equal(ids.get('workspace').hidden,false);
 assert.equal(ids.get('case-title').textContent,JSON.parse(data).experiments[0].title);
+const goal = JSON.parse(data).experiments[0].selector;
+if (goal.stdout_checks) {
+ assert.match(ids.get('goal-note').textContent, /must match all/);
+ for (const check of goal.stdout_checks) assert.ok(ids.get('selector').textContent.includes(check.pointer));
+}
 assert.match(ids.get('load-status').textContent,/^Evidence loaded\./);
 assert.match(ids.get('integrity-note').textContent,/original match; alternate match/);
 console.log(JSON.stringify({passed:true,fetch_calls:fetchCalls,actual_inline_controller:true,dom:'minimal test double; not browser/layout verification'}));

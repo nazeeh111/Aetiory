@@ -18,6 +18,8 @@ mode: "recorded" | "imported"
 status: "accepted" | "no_effect" | "refused" | "partial"
 selector: {kind:"html-id-following-element-sibling", id:string, sibling:0..16}
        or {kind:"literal-json-pointer"|"json-pointer", pointer:string}
+       or {kind:"successful-exit", stdout_pointer:string|null, stdout_expected:array|null}
+       or {kind:"successful-exit", stdout_checks:[{pointer:string, expected:array}]}
 artifacts: {
   before: {text:string, media_type:string, sha256:64-hex-string|null},
   after:  {text:string, media_type:string, sha256:64-hex-string|null}|null
@@ -59,6 +61,12 @@ textContent; it ignores output attributes, URLs and all other tags. Complete
 outputs remain literal text and are never inserted as live HTML. Parsed paths follow
 JSON Pointer escaping. Their values must be derived by the CLI parser, not from
 shifted character offsets or an invented model response.
+
+For successful exits the retained selector uses the native typed encoding.
+Two to sixteen distinct pointers share one captured stdout document. Every
+check must match in the alternate run and the original must fail the joint
+goal. The reader preserves number token types, rejects duplicate names and
+does not execute the original program. See the [matching rules](../../docs/EXECUTION.md#stdout-goals).
 
 The browser verifies UTF-8 artifact-text hashes via WebCrypto where available.
 Only matching actual artifact text is downloadable; alternate downloads are

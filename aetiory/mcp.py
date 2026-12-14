@@ -52,12 +52,14 @@ STRING = {"type": "string", "maxLength": 4096}
 TIMEOUT = {"type": "number", "minimum": .01, "maximum": 300}
 TOOLS = [
     {"name": "diagnose_program", "description":
-     "Run a trusted standalone Python script, preserve its failure, and search earlier returns for exit0 with an optional exact parsed JSON stdout value. Fresh paired replay, unchanged undo and portable evidence are required. This does not edit or repair source; not a sandbox.",
+     "Run a trusted standalone Python script, preserve its failure, and search earlier returns for exit 0 and all requested typed JSON stdout values in one run. Fresh paired replay, unchanged undo and portable evidence are required. This does not edit or repair source; not a sandbox.",
      "inputSchema": schema({"script": STRING,
        "modules": {"type": "object", "maxProperties": 15, "additionalProperties": STRING},
        "inputs": {"type": "array", "maxItems": 16, "items": STRING},
        "arguments": {"type": "array", "maxItems": 64, "items": STRING},
        "stdout_pointer": STRING, "stdout_equals": STRING,
+       "stdout_checks": {"type": "array", "minItems": 1, "maxItems": 16,
+                         "items": schema({"pointer": STRING, "equals": STRING}, ["pointer", "equals"])},
        "title": {"type": "string", "minLength": 1, "maxLength": 256},
        "max_events": {"type": "integer", "minimum": 1, "maximum": 500000},
        "max_trials": {"type": "integer", "minimum": 1, "maximum": 512},
@@ -160,7 +162,7 @@ class Server:
 
     def summary(self, report):
         keys = ("schema", "kind", "status", "baseline_byte_parity", "candidate_count",
-                "trial_count", "seconds", "undo_byte_identical", "termination_reason", "coverage", "next_action", "stop_trigger", "limitations")
+                "trial_count", "seconds", "undo_byte_identical", "termination_reason", "coverage", "next_action", "stop_trigger", "stdout_summary", "limitations")
         return {k: report[k] for k in keys if k in report}
 
     def call(self, name, arguments):
@@ -216,11 +218,22 @@ class Server:
                         raise ValueError("Input argument references an undeclared file")
                     value = inputs[int(index)]
                 resolved.append(value)
+            if "stdout_checks" in arguments:
+                checks = arguments["stdout_checks"]
+                if ("stdout_pointer" in arguments or "stdout_equals" in arguments
+                        or type(checks) is not list or not 1 <= len(checks) <= 16):
+                    raise ValueError("Supply 1–16 stdout_checks without separate stdout options")
+                for item in checks:
+                    fields(item, ("pointer", "equals"), ("pointer", "equals"))
+                pointers = [text(item["pointer"]) for item in checks]
+                values = [text(item["equals"]) for item in checks]
+            else:
+                pointers = text(arguments["stdout_pointer"]) if "stdout_pointer" in arguments else None
+                values = text(arguments["stdout_equals"]) if "stdout_equals" in arguments else None
             from .diagnose import diagnose
             report = diagnose(SimpleNamespace(script=str(script), module=declarations, input=inputs,
                 arg=resolved, out=str(output), timeout=timeout,
-                stdout_pointer=text(arguments["stdout_pointer"]) if "stdout_pointer" in arguments else None,
-                stdout_equals=text(arguments["stdout_equals"]) if "stdout_equals" in arguments else None,
+                stdout_pointer=pointers, stdout_equals=values,
                 title=text(arguments.get("title", "Why did this script fail?"), 256),
                 max_events=number(arguments.get("max_events", 300000), 1, 500000, True),
                 max_trials=number(arguments.get("max_trials", 128), 1, 512, True),

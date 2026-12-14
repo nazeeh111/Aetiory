@@ -108,8 +108,7 @@ def experiment(observation_path, search_path, title="A paired return experiment"
         alternate_outcome = engine.validate_target_outcome(engine.decode_artifact(after, "json"))
         if engine.outcome_goal(original_outcome, selector) or not engine.outcome_goal(alternate_outcome, selector):
             raise engine.Refusal("Retained actual outcomes do not satisfy the requested failure-to-success goal")
-        view_selector = {"kind": "successful-exit", "stdout_pointer": selector["stdout_pointer"],
-                         "stdout_expected": selector["stdout_expected"]}
+        view_selector = {**selector, "kind": "successful-exit"}
         changes = [{"path": "Requested successful outcome", "before": False, "after": True, "selected": True}]
         for change in full_changes(original_outcome, alternate_outcome):
             change["selected"] = False
@@ -238,6 +237,10 @@ def export_partial(observation_path, search_path, title, output):
                       search.get("undo_byte_identical") is True, scan_complete=known)
     if summary != {"termination_reason": search.get("termination_reason"), "coverage": coverage, "next_action": search.get("next_action")}:
         raise engine.Refusal("Retained termination reason or coverage does not match trials")
+    if "stdout_summary" in search:
+        engine.validate_selector(search["selector"])
+        if search["stdout_summary"] != engine.stdout_summary(search["selector"], trials):
+            raise engine.Refusal("Retained stdout summary does not match trials")
     if search.get("undo_byte_identical") is True:
         undo = search["fresh_undo"]
         if undo.get("ok") is not True or artifact(undo["directory"], manifest["artifact"], undo["artifact"]) != before:

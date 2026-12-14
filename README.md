@@ -82,6 +82,36 @@ owned workload with a retained defect. It is not an upstream bug, a customer
 case, or a correctness proof for other inputs. Reproduction records the local
 interpreter and source identities; different versions require a new observation.
 
+## Check several fields in one run
+
+If other output fields legitimately vary, name the ones that must hold
+together. Run this separately from the complete-object example.
+
+```sh
+faultsplice diagnose --script examples/partition_records.py \
+  --input examples/inputs/records.csv \
+  --arg "$(pwd)/examples/inputs/records.csv" --arg 128 \
+  --stdout-pointer /records --stdout-equals 9 \
+  --stdout-pointer /total --stdout-equals 3370 \
+  --out experiments/count-and-total
+```
+
+The installed workflow on the included CSV produced these results. The second
+case changes only the required count to 999 and uses a new destination.
+
+| Required records | Trials | Matched records | Matched total | Matched together | Result |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 9 | 2 | 1 | 1 | 1 | `diagnosed` |
+| 999 | 3 | 0 | 1 | 0 | `unresolved` |
+
+Read `stdout_summary.checks` to see which requirement each trial could
+satisfy. Only `all_matched_trials` counts simultaneous matches. A diagnosis
+also requires the parent, replay and unchanged controls. Search pairs
+pointers and expected JSON values in order, up to 16 distinct paths. Use the
+empty pointer for an entire document. Repeated paths or JSON object keys are
+ambiguous and refused. The integer `9`, decimal `9.0` and string `"9"` are
+distinct. See the [exact matching rules](docs/EXECUTION.md#stdout-goals).
+
 ## Diagnose your own failure
 
 Run a trusted standalone source file unchanged:
@@ -110,7 +140,7 @@ emitted before the split. Retained trials, source context, observed callers,
 fresh replay and unchanged control stay together in the portable viewer.
 
 For separate capture and search, use `observe --capture-outcome`, then
-`search --successful-exit` with an optional stdout predicate.
+`search --successful-exit` with the same repeatable stdout options.
 
 ## From an artifact to an experiment
 
