@@ -61,8 +61,26 @@ search, fresh native replay, unchanged undo and portable export in one call.
 `inputs` and `arguments` follow `observe_program`, including `@input:0`.
 
 Pass both `stdout_pointer` and `stdout_equals` to require actual output, where
-`stdout_equals` is a JSON string such as `"{\"count\":9}"`. No arbitrary predicate
-code is evaluated. The response separates `diagnosed`, `unresolved` and
+`stdout_equals` is a JSON string such as `"{\"count\":9}"`. For multiple values, use `stdout_checks` instead. Each `equals` is JSON
+text, so an agent can retain exact number types across the transport.
+
+```json
+{
+  "script": "examples/partition_records.py",
+  "inputs": ["examples/inputs/records.csv"],
+  "arguments": ["@input:0", "128"],
+  "stdout_checks": [
+    {"pointer": "/records", "equals": "9"},
+    {"pointer": "/total", "equals": "3370"}
+  ]
+}
+```
+
+Use Python 3.12+ for this fixture. Supply 1–16 distinct pointers. The complete
+goal must hold for one output. Use `stdout_summary` from the diagnosis or its
+retained handle for per-field counts. Use `all_matched_trials` for joint
+matches, then require `diagnosed` before reporting a reproduced effect.
+No arbitrary predicate code is evaluated. The response separates `diagnosed`, `unresolved` and
 `refused`, with session handles and local receipt/viewer paths. Inspect the
 `diagnosis` handle or replay its `intervention` handle. A diagnosed return is
 not a source repair; engine capture success is distinct from target exit0.

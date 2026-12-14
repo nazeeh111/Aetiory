@@ -88,18 +88,42 @@ incomplete workers are not searchable target failures. Each stream is limited
 to128KiB of strict UTF-8; overflow refuses without truncation. The paired child
 includes flushed output produced before the split.
 
-A successful-exit selector has kind `outcome`, `stdout_pointer` (null or a JSON
-pointer) and `stdout_expected` (null or the engine's canonical packed JSON value).
-It requires normal exit0, plus the optional exact typed stdout value. JSON object
-key order is irrelevant; integers and floats remain different types. As in
-Python value equality, positive and negative floating zero satisfy the same
-predicate. Source return hashing still binds the original complete typed value.
-Outcome-only searches may replace a portable return withNone across types; legacy
-artifact searches keep their same-type policy. No function-specific candidates
-or target-file fingerprints authorize a result.
+## Stdout goals
 
-The portable consumer validates canonical outcome shapes and independently
-checks exit/stdout consistency, preserving number token types with source-aware
-JSON parsing. Older browser engines without that capability leave numeric
-stdout goals unverified and disable accepted-alternate downloads. This is a
+A successful-exit selector has kind `outcome`. Exit-only and single-field
+selectors keep `stdout_pointer` and `stdout_expected`. Both are null for an
+exit-only goal. A single field uses a JSON Pointer and a typed, packed value.
+Two through sixteen fields use `stdout_checks` with one `pointer` and packed
+`expected` per entry. Each expected value is limited to 2 KiB packed. Repeat
+the CLI options in pairs. Paths and values are matched by occurrence number.
+
+One normal exit 0 must satisfy every requested field, as in an
+[all-of constraint](https://json-schema.org/understanding-json-schema/reference/combining).
+For each eligible trial, the engine parses stdout once. Paths follow
+[RFC 6901](https://www.rfc-editor.org/rfc/rfc6901). An empty pointer selects
+the whole document, `/` selects an empty object key, `~1` represents a slash
+and `~0` a tilde. Array indices use decimal integers without leading zeros.
+Repeated pointers and mismatched argument counts fail before observation.
+
+The [JSON interoperability guidance](https://www.rfc-editor.org/rfc/rfc8259)
+describes inconsistent handling of repeated names. The parser checks
+[object pairs](https://docs.python.org/3/library/json.html#json.JSONDecoder)
+before collapsing them to a dictionary. Duplicate names and nonfinite decimals
+invalidate expected JSON. Such stdout cannot satisfy a typed goal. Object key
+order is irrelevant. Integer, float and boolean types stay distinct. Floating
+zeros of either sign satisfy the same predicate. Source return hashing still
+binds the complete typed value.
+
+`stdout_summary.exit_zero_trials` counts completed, parent-matched trials
+with a normal zero exit, including malformed stdout. `checks` holds the
+matched trial count for each pointer. The retained trial's `stdout_matches`
+lists booleans in pointer order, or null for other exits. An invalid JSON
+document yields all false. The engine never combines successes across trials.
+A positive `all_matched_trials` still requires unchanged output and fresh replay
+for a diagnosis. Outcome searches can test a portable return of `None` across
+types. Artifact searches retain their same-type policy.
+
+The portable reader uses the same bounded number-token walk for the record
+and captured stdout. It can distinguish integer and decimal tokens even when
+the browser provides no JSON reviver source context. This is a
 consistency check on unauthenticated records, not fresh execution or attestation.
