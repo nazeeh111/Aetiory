@@ -2,6 +2,8 @@
 
 # Faultsplice
 
+The repository is named Aetiory; the product is Faultsplice.
+
 > **Faultsplice, distributed as Aetiory.** The distribution and import remain `aetiory`. New installs provide both `faultsplice` and `aetiory` commands; existing releases and recorded evidence retain their Aetiory provenance.
 
 **A changed failure is not success. Check the output you actually need.**
